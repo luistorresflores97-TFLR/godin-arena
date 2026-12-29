@@ -16,6 +16,8 @@ export default function GesturesGame({
   onFinish: (points: number) => void;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const mountedRef = useRef(true);
   const [prompt] = useState(PROMPTS[Math.floor(Math.random() * PROMPTS.length)]);
   const [cameraOn, setCameraOn] = useState(false);
 
@@ -23,6 +25,9 @@ export default function GesturesGame({
     if (!consentCamera) return alert('Activa el consentimiento de cámara en el registro.');
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+      if (!mountedRef.current) return stream.getTracks().forEach((t) => t.stop());
+      streamRef.current?.getTracks().forEach((t) => t.stop());
+      streamRef.current = stream;
       if (videoRef.current) videoRef.current.srcObject = stream;
       setCameraOn(true);
     } catch {
@@ -31,9 +36,10 @@ export default function GesturesGame({
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      const stream = videoRef.current?.srcObject as MediaStream | null;
-      stream?.getTracks().forEach((t) => t.stop());
+      mountedRef.current = false;
+      streamRef.current?.getTracks().forEach((t) => t.stop());
     };
   }, []);
 
