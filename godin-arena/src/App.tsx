@@ -1,14 +1,16 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Trophy, Users, Home, Gamepad2, Download } from 'lucide-react';
 import { supabase } from './lib/supabase';
-import { useRoomRealtime } from './hooks/useRoomRealtime';
-import { GameId, getGodinLevel, weightedAverageScore } from './lib/scoring';
+import { BastaRound, countOnlinePlayers, useRoomRealtime } from './hooks/useRoomRealtime';
+import { GameId, getGodinLevel, roundPoints, weightedAverageScore } from './lib/scoring';
+import { loadDictionary } from './lib/dictionary';
 import BastaGame from './components/BastaGame';
 import GesturesGame from './components/GesturesGame';
 import TriviaGame from './components/TriviaGame';
 import MusicGame from './components/MusicGame';
 
 const LETTERS = 'ABCDEFGHIJKLMNÑOPQRSTUVXYZ';
+const MAX_PLAYERS = 10;
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -27,13 +29,16 @@ export default function App() {
   const [funFact, setFunFact] = useState('');
   const [consentCamera, setConsentCamera] = useState(false);
 
-  const [letter, setLetter] = useState('M');
+  const [joining, setJoining] = useState(false);
+  const [round, setRound] = useState<BastaRound | null>(null);
+  const lastRoundId = useRef<string | null>(null);
   const [gamePoints, setGamePoints] = useState<Record<GameId, number>>({
     basta: 0,
     gestures: 0,
     trivia: 0,
     music: 0,
   });
+  const pointsRef = useRef(gamePoints);
   const [roster, setRoster] = useState<any[]>([]);
 
   useEffect(() => {
@@ -45,10 +50,34 @@ export default function App() {
     return () => window.removeEventListener('beforeinstallprompt', onPrompt);
   }, []);
 
-  const { onlineIds, countdown, triggerFirstFinish10s, setCountdown } = useRoomRealtime(
-    roomCode,
-    playerId
-  );
+  const code = roomCode.trim().toUpperCase();
+  const {
+    onlineIds,
+    latestRound,
+    closings,
+    participants,
+    entries,
+    startRound,
+    joinRound,
+    submitAnswers,
+    triggerCountdown,
+  } = useRoomRealtime(code, playerId);
+
+  const enterRound = (next: BastaRound) => {
+    lastRoundId.current = next.id;
+    setRound(next);
+    setScreen('basta');
+  };
+
+  // Cuando alguien inicia Basta, quien esté en el inicio entra con la misma letra.
+  // A quien esté en otro juego no se le interrumpe.
+  useEffect(() => {
+    if (!latestRound || round || screen !== 'dashboard') return;
+    // Con la cuenta atrás en marcha ya no se entra: la ronda está por puntuarse.
+    if (latestRound.id === lastRoundId.current || closings[latestRound.id]) return;
+    enterRound(latestRound);
+    joinRound(latestRound.id);
+  }, [latestRound, round, screen]);
 
   const refreshRoster = async (rId: string) => {
     const { data } = await supabase.from('players').select('*').eq('room_id', rId);
@@ -57,30 +86,44 @@ export default function App() {
 
   const handleJoin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!nickname.trim()) return;
+    if (!nickname.trim() || !code || joining) return;
+    setJoining(true);
+    try {
+      await joinRoom();
+    } finally {
+      setJoining(false);
+    }
+  };
 
+  const joinRoom = async () => {
     let { data: room } = await supabase
       .from('rooms')
       .select('*')
-      .eq('code', roomCode.toUpperCase())
+      .eq('code', code)
       .maybeSingle();
 
     if (!room) {
       const { data: created, error } = await supabase
         .from('rooms')
-        .insert({ code: roomCode.toUpperCase(), status: 'lobby' })
+        .insert({ code, status: 'lobby' })
         .select()
         .single();
-      if (error) return alert(error.message);
       room = created;
+      if (error) {
+        // Otra persona pudo crear la misma sala en ese instante: se usa la suya.
+        const { data: existing } = await supabase
+          .from('rooms')
+          .select('*')
+          .eq('code', code)
+          .maybeSingle();
+        if (!existing) return alert(error.message);
+        room = existing;
+      }
     }
 
-    const { count } = await supabase
-      .from('players')
-      .select('*', { count: 'exact', head: true })
-      .eq('room_id', room.id);
-
-    if ((count ?? 0) >= 10) return alert('Sala llena (máx. 10 jugadores).');
+    if ((await countOnlinePlayers(code)) >= MAX_PLAYERS) {
+      return alert(`Sala llena (máx. ${MAX_PLAYERS} jugadores).`);
+    }
 
     const { data: player, error: pErr } = await supabase
       .from('players')
@@ -99,21 +142,32 @@ export default function App() {
     setRoomId(room.id);
     setPlayerId(player.id);
     await refreshRoster(room.id);
+    loadDictionary().catch(() => {}); // Se adelanta la descarga; Basta reintenta si falla.
     setScreen('dashboard');
   };
 
   const openGame = async (game: GameId) => {
     if (!roomId) return;
-    setCountdown(null);
-    if (game === 'basta') setLetter(LETTERS[Math.floor(Math.random() * LETTERS.length)]);
+    if (game === 'basta') {
+      if (round) return setScreen('basta');
+      const next = {
+        id: crypto.randomUUID(),
+        letter: LETTERS[Math.floor(Math.random() * LETTERS.length)],
+      };
+      enterRound(next);
+      startRound(next);
+    }
     await supabase.from('rooms').update({ status: 'playing', active_game: game }).eq('id', roomId);
+    if (game === 'basta') return;
     await refreshRoster(roomId);
     setScreen(game);
   };
 
-  const finishGame = async (game: GameId, pts: number) => {
-    const updated = { ...gamePoints, [game]: (gamePoints[game] || 0) + pts };
-    const total = Object.values(updated).reduce((a, b) => a + b, 0);
+  const addPoints = async (game: GameId, pts: number) => {
+    const current = pointsRef.current;
+    const updated = { ...current, [game]: roundPoints((current[game] || 0) + pts) };
+    const total = roundPoints(Object.values(updated).reduce((a, b) => a + b, 0));
+    pointsRef.current = updated;
     setGamePoints(updated);
 
     if (playerId && roomId) {
@@ -124,10 +178,19 @@ export default function App() {
       await supabase.from('rooms').update({ status: 'review' }).eq('id', roomId);
       await refreshRoster(roomId);
     }
+  };
+
+  const finishGame = async (game: GameId, pts: number) => {
+    await addPoints(game, pts);
     setScreen('dashboard');
   };
 
-  const totalPoints = Object.values(gamePoints).reduce((a, b) => a + b, 0);
+  const closeRound = () => {
+    setRound(null);
+    setScreen((current) => (current === 'basta' ? 'dashboard' : current));
+  };
+
+  const totalPoints = roundPoints(Object.values(gamePoints).reduce((a, b) => a + b, 0));
   const avgScore = weightedAverageScore(gamePoints);
   const level = getGodinLevel(totalPoints);
 
@@ -136,7 +199,7 @@ export default function App() {
       <header className="sticky top-0 z-10 bg-slate-950/90 backdrop-blur border-b border-slate-800 px-4 py-3 flex items-center justify-between">
         <div>
           <h1 className="text-lg font-bold text-indigo-400">Godín Arena</h1>
-          <p className="text-[11px] text-slate-400">Sala {roomCode.toUpperCase()}</p>
+          <p className="text-[11px] text-slate-400">Sala {code}</p>
         </div>
         <div className="flex items-center gap-2">
           {installPrompt && (
@@ -146,7 +209,7 @@ export default function App() {
           )}
           <div className="flex items-center gap-1 text-xs bg-slate-900 px-2.5 py-1.5 rounded-lg">
             <Users className="w-3.5 h-3.5 text-emerald-400" />
-            {Math.max(1, onlineIds.length)}/10
+            {Math.max(1, onlineIds.length)}/{MAX_PLAYERS}
           </div>
         </div>
       </header>
@@ -163,7 +226,9 @@ export default function App() {
               <input type="checkbox" checked={consentCamera} onChange={(e) => setConsentCamera(e.target.checked)} />
               Acepto cámara para Caras y Gestos
             </label>
-            <button className="w-full py-3 rounded-xl bg-indigo-600 font-semibold text-sm">Entrar</button>
+            <button disabled={joining} className="w-full py-3 rounded-xl bg-indigo-600 font-semibold text-sm disabled:opacity-50">
+              {joining ? 'Entrando…' : 'Entrar'}
+            </button>
           </form>
         )}
 
@@ -183,7 +248,7 @@ export default function App() {
             <div className="grid grid-cols-2 gap-3">
               <button onClick={() => openGame('basta')} className="p-4 rounded-2xl bg-indigo-600 text-left">
                 <div className="font-bold text-sm">Basta</div>
-                <div className="text-[11px] text-indigo-100">Pts: {gamePoints.basta}</div>
+                <div className="text-[11px] text-indigo-100">{round ? 'Ronda en curso' : `Pts: ${gamePoints.basta}`}</div>
               </button>
               <button onClick={() => openGame('gestures')} className="p-4 rounded-2xl bg-slate-900 border border-slate-800 text-left">
                 <div className="font-bold text-sm">Caras y gestos</div>
@@ -201,15 +266,25 @@ export default function App() {
           </>
         )}
 
-        {screen === 'basta' && playerId && (
-          <BastaGame
-            letter={letter}
-            playerId={playerId}
-            nickname={nickname}
-            countdown={countdown}
-            onTrigger10s={triggerFirstFinish10s}
-            onFinish={(pts) => finishGame('basta', pts)}
-          />
+        {/* Sigue montado al ir a otra pantalla para no perder las respuestas de la ronda. */}
+        {playerId && round && (
+          <div className={screen === 'basta' ? '' : 'hidden'}>
+            <BastaGame
+              key={round.id}
+              letter={round.letter}
+              playerId={playerId}
+              closesAt={closings[round.id] ?? null}
+              entries={entries[round.id] ?? {}}
+              waitingFor={(participants[round.id] ?? []).filter((id) => onlineIds.includes(id))}
+              onTrigger10s={() => triggerCountdown(round.id)}
+              onSubmit={(answers) => submitAnswers(round.id, { playerId, nickname, answers })}
+              onScored={(pts) => {
+                addPoints('basta', pts);
+                if (screen !== 'basta') closeRound();
+              }}
+              onClose={closeRound}
+            />
+          </div>
         )}
 
         {screen === 'gestures' && (
@@ -217,7 +292,7 @@ export default function App() {
         )}
 
         {screen === 'trivia' && (
-          <TriviaGame players={roster} onFinish={(pts) => finishGame('trivia', pts)} />
+          <TriviaGame players={roster} playerId={playerId} onlineIds={onlineIds} onFinish={(pts) => finishGame('trivia', pts)} />
         )}
 
         {screen === 'music' && (

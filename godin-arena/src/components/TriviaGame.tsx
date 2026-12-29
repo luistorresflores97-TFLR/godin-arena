@@ -1,22 +1,45 @@
 import React, { useState } from 'react';
 
 interface PlayerProfile {
+  id: string;
   nickname: string;
   role_area: string;
   icebreaker_answers?: { funFact?: string };
 }
 
+const AREAS = ['Recursos Humanos', 'Logística', 'Dirección', 'Ventas', 'Sistemas', 'Finanzas'];
+
+const shuffle = <T,>(items: T[]) =>
+  items
+    .map((item) => ({ item, order: Math.random() }))
+    .sort((a, b) => a.order - b.order)
+    .map(({ item }) => item);
+
+// Pregunta por alguien conectado que no seas tú; si juegas solo, por ti.
+function buildQuestion(players: PlayerProfile[], playerId: string | null, onlineIds: string[]) {
+  const others = players.filter((p) => p.id !== playerId && onlineIds.includes(p.id));
+  const target = shuffle(others)[0] ??
+    players.find((p) => p.id === playerId) ?? { nickname: 'Compañero', role_area: 'Ventas' };
+  const wrong = AREAS.filter((a) => a.toLowerCase() !== target.role_area.trim().toLowerCase());
+  return {
+    target: target as Omit<PlayerProfile, 'id'>,
+    options: shuffle([target.role_area, ...shuffle(wrong).slice(0, 3)]),
+  };
+}
+
 export default function TriviaGame({
   players,
+  playerId,
+  onlineIds,
   onFinish,
 }: {
   players: PlayerProfile[];
+  playerId: string | null;
+  onlineIds: string[];
   onFinish: (points: number) => void;
 }) {
-  const target = players[0] || { nickname: 'Compañero', role_area: 'Ventas' };
+  const [{ target, options }] = useState(() => buildQuestion(players, playerId, onlineIds));
   const [picked, setPicked] = useState('');
-
-  const options = [target.role_area, 'Recursos Humanos', 'Logística', 'Dirección'];
 
   const confirm = () => {
     const pts = picked === target.role_area ? 30 : 0;

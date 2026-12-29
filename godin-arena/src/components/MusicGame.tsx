@@ -7,7 +7,7 @@ const TRACKS = [
 ];
 
 export default function MusicGame({ onFinish }: { onFinish: (points: number) => void }) {
-  const track = TRACKS[Math.floor(Math.random() * TRACKS.length)];
+  const [track] = useState(() => TRACKS[Math.floor(Math.random() * TRACKS.length)]);
   const [selected, setSelected] = useState('');
 
   const playBeep = () => {
