@@ -1,0 +1,6 @@
+.env*
+*.local
+.env.local.txt
+netlify.toml.txt
+node_modules/
+dist/
